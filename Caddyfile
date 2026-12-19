@@ -1,0 +1,125 @@
+:8080 {
+	# Perf (Workstream C): zstd first (smaller than gzip, stock Caddy
+	# supports it), gzip fallback, skip tiny bodies. Caddy's default
+	# content-type list already excludes images/fonts.
+	encode {
+		zstd
+		gzip 6
+		minimum_length 1024
+	}
+
+	# Phase 13 secure headers (rental gateway only; existing nginx untouched).
+	# CSP is Report-Only on Tailscale HTTP staging (upgrade-insecure-requests
+	# would break http:// asset loads); switch to enforcing CSP + HSTS
+	# preload only behind public HTTPS domain (Phase 15).
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(self), usb=(), interest-cohort=()"
+		X-Frame-Options "DENY"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
+		Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		-Server
+	}
+
+	# Basic abuse guard available in stock Caddy (no rate-limit module in
+	# caddy:2-alpine; per-surface rate limiting stays in edge functions /
+	# Phase 13 limiter logic — see PHASE-14-TEST-REPORT.md).
+	request_body {
+		max_size 10MB
+	}
+
+	# Rental-only gateway health endpoint (does not expose internals).
+	handle /healthz {
+		header Content-Type "application/json"
+		respond `{"status":"ok","service":"rental-gateway"}` 200
+	}
+
+	# API/auth/function responses are per-user and must never be cached
+	# by a browser or CDN. no-store also stops heuristic caching of
+	# PostgREST GETs (wallet/order data) on shared devices.
+	handle /auth/v1/* {
+		# GoTrue preflight returns 204 without CORS headers; answer it at
+		# the gateway so tenant-domain origins never block auth calls.
+		@auth_preflight method OPTIONS
+		handle @auth_preflight {
+			header Access-Control-Allow-Origin "*"
+			header Access-Control-Allow-Methods "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+			header Access-Control-Allow-Headers "apikey, authorization, content-type, x-client-info, x-supabase-api-version"
+			header Access-Control-Max-Age "86400"
+			respond 204
+		}
+		header Cache-Control "no-store"
+		uri strip_prefix /auth/v1
+		reverse_proxy auth:9999 {
+			# Keep upstream connections warm; avoids a TCP handshake
+			# (and TIME_WAIT churn) on every API call under load.
+			transport http {
+				keepalive 30s
+				keepalive_idle_conns 32
+			}
+		}
+	}
+
+	handle /rest/v1/* {
+		header Cache-Control "no-store"
+		uri strip_prefix /rest/v1
+		reverse_proxy rest:3000 {
+			transport http {
+				keepalive 30s
+				keepalive_idle_conns 32
+			}
+		}
+	}
+
+	handle /functions/v1/* {
+		header Cache-Control "no-store"
+		uri strip_prefix /functions/v1
+		reverse_proxy functions:9000 {
+			transport http {
+				keepalive 30s
+				keepalive_idle_conns 32
+			}
+		}
+	}
+
+	handle /realtime/v1/* {
+		respond "Realtime not enabled on this slim staging stack" 503
+	}
+
+	handle /storage/v1/* {
+		respond "Storage API not enabled on this slim staging stack" 503
+	}
+
+	handle {
+		root * /srv
+
+		# Perf cache policy (Workstream C):
+		# - /assets/* are Vite content-hashed: cache forever, immutable.
+		#   A new deploy = new filenames, so this can never serve stale JS.
+		# - index.html (and SPA fallback routes) must revalidate every
+		#   load, otherwise users keep pointing at deleted old assets.
+		# - Unhashed public files (favicon/og/manifest/robots) get a week
+		#   + stale-while-revalidate; bump ?v= in index.html to force.
+		@hashed path /assets/*
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+
+		@publicStatic path /favicon.ico /favicon.png /og-image* /manifest.json /robots.txt /sitemap.xml /placeholder.svg
+		header @publicStatic Cache-Control "public, max-age=604800, stale-while-revalidate=86400"
+
+		# Everything else here is index.html or an SPA fallback route
+		# serving index.html — both must revalidate.
+		@spa not path /assets/* /favicon.ico /favicon.png /og-image* /manifest.json /robots.txt /sitemap.xml /placeholder.svg
+		header @spa Cache-Control "no-cache"
+
+		# Preserved from live branding deploy: key HTML routes no-store
+		# (declared after @spa so it wins on these paths).
+		@html path / /index.html /pricing /checkout /features /faq
+		header @html Cache-Control "no-cache, no-store, must-revalidate"
+
+		try_files {path} /index.html
+		file_server
+	}
+}

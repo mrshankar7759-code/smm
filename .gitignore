@@ -1,0 +1,11 @@
+.env
+*.env
+!.env.example
+backups/
+dist.old*/
+dist.prev*/
+node_modules/
+*.dump
+*.sql.gz
+*.pem
+*.key

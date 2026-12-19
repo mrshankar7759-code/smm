@@ -1,0 +1,1 @@
+DELETE FROM public.api_keys WHERE user_id = 'e51ea81d-e5b2-4584-8d0b-867c0819b9d4' AND id <> 'dbac2397-174c-4ffd-8bc3-486663bec454';
